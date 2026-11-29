@@ -10448,7 +10448,7 @@ def build_engine_poly_hip(gpu, llama, portable=False) -> Path:
     """Compile strata-poly for this AMD GPU into engine-poly/ (again only when its source changed: a `git pull`).
     Windows: AMD's TheRock Windows wheels in .rocm-win (build_engine_poly_hip_win; portable: see that function).
     Linux: ROCm from rocm_root: a system ROCm 7 or AMD's TheRock wheels in .venv, as for the main engine's HIP
-    build.  There is no ready-made AMD engine and no HIP image encoder: images stay off."""
+    build. There is no ready-made AMD engine; opt-in Inkling readers are built separately by build_inkling_hip_vision."""
     if WIN:
         return build_engine_poly_hip_win(gpu, llama, portable)
     eng = ROOT / ENGINE_POLY_DIR
@@ -10499,7 +10499,7 @@ def build_engine_poly_hip_win(gpu, llama, portable=False) -> Path:
     mix it with cl.exe: tools/hip/build_windows.bat).  The DLLs and kernels it loads are the ready-made main engine's
     bundled ROCm, or .rocm-win's own: the config's lib_dirs points there, so the libraries are not on the disk twice.
     portable (--max-compatibility): STRATA_PORTABLE, the release build (AVX2 baseline, static MSVC runtime), for other
-    PCs.  There is no HIP image encoder: images stay off."""
+    PCs. Opt-in Inkling image readers are built separately by build_inkling_hip_vision."""
     eng = ROOT / ENGINE_POLY_DIR
     eng.mkdir(exist_ok=True)
     stamp = eng / "BUILD.json"

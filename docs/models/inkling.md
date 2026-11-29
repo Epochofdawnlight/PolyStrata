@@ -301,6 +301,9 @@ RX 9060 XT on Linux ([#309](https://github.com/simplexai-labs/PolyStrata/issues/
 Not run yet: `--expert-gpu` on two cards (built but not run), `--layer-split`
 on two unequal cards (below; it has run on two RTX 2070 Super), UD-Q4_K_XL on the 8 GB card and UD-Q4_K_XL on a Mac.
 Pictures go through Unsloth's mmproj-F16.gguf, read on the CPU (`--vision cpu`) or the card; on a Mac, on the CPU.
+Windows HIP has an opt-in [experimental image path](../INKLING_HIP_VISION.md), using the own inkling2v CPU/HIP tower,
+including ISTA's BF16 mmproj. It requires serial serving and manual numerical/inference acceptance; build success alone
+does not validate visual answers.
 Setup downloads the DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB) and enables `--draft-model` by default on
 a Mac or an NVIDIA card that holds all of the model's experts (`--no-draft` or `--mtp off` at setup leaves it off; on a
 card that holds only part of the experts it stays off by default so it does not crowd out cached experts, and `--mtp on`
