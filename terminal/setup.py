@@ -10551,6 +10551,38 @@ def build_engine_poly_hip_win(gpu, llama, portable=False) -> Path:
     return eng
 
 
+def build_inkling_hip_vision(eng: Path, gpu: dict, llama, vision: str, portable=False) -> None:
+    """Opt-in inkling2v readers: the own CPU tower and the same tower compiled as HIP."""
+    stamp = eng / "BUILD.json"
+    meta = json.loads(stamp.read_text(encoding="utf-8"))
+    vsrc = source_hash(VISION_SOURCES)
+    build_vision_cpu(eng, stamp, meta, llama, vsrc, portable)
+    if vision != "gpu":
+        return
+    archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
+    if not WIN:
+        meta = json.loads(stamp.read_text(encoding="utf-8"))
+        build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
+        return
+    root, _ = rocm_win_root(archs)
+    rocm = root.as_posix()
+    build = ROOT / "build-inkling-vision-hip"
+    cmake_build(ROOT / "tools" / "vision", build, "strata-vision",
+                ["-DSTRATA_VISION_HIP=ON", "-DSTRATA_VISION_HIP_ARCHS=" + ";".join(archs),
+                 f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}",
+                 f"-DCMAKE_C_COMPILER={rocm}/lib/llvm/bin/clang.exe",
+                 f"-DCMAKE_CXX_COMPILER={rocm}/lib/llvm/bin/clang++.exe",
+                 f"-DCMAKE_HIP_COMPILER={rocm}/lib/llvm/bin/clang++.exe",
+                 f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}", f"-DCMAKE_PREFIX_PATH={rocm}",
+                 f'-DCMAKE_HIP_FLAGS=--rocm-path="{rocm}" --rocm-device-lib-path="{rocm}/lib/llvm/amdgcn/bitcode"'],
+                find_vcvars(), "build-inkling-vision-hip.bat")
+    shutil.copy2(build / "bin" / HVEXE, eng / HVEXE)
+    meta = json.loads(stamp.read_text(encoding="utf-8"))
+    stamp.write_text(json.dumps({**meta, "vision": "gpu", "vision_src": vsrc,
+                                "vision_archs": archs, "vision_cpu": VEXE, "vision_gpu": HVEXE}, indent=1))
+    hip_runtime_beside_exe(eng)
+
+
 def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None) -> None:
     """Before a model of strata-poly starts: the engine setup installed is replaced when its source changed (a `git
     pull`) or the card is another generation, a ready-made one by the release's for the new source, one compiled here
@@ -10668,8 +10700,10 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         # so the size, the images and the small-card flags below are this card's
         warn(f"{title} runs on one card so far (--layer-split is not supported for it yet): using {gpu_name(gpu)}")
     sees = fam.get("vision") is True
-    if sees and hip:   # the image encoder is a CUDA program: no HIP build of it yet (as for the main engine)
-        say("  Images: the image encoder is a CUDA program: on the AMD card images are off (text answers).")
+    if sees and hip and family != "inkling":
+        if a.vision not in (None, "no", "none"):
+            fail(f"{title} has no installed HIP image reader", "use --vision no or a supported image reader")
+        say("  Images: this family's HIP image reader is not installed; images are off.")
         sees = False
     unused = [flag for flag, given in (
         ("--vision", not sees and a.vision not in (None, "no", "none")),
@@ -10707,7 +10741,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     # images: the encoder on the GPU takes VRAM the experts would have, so a small card gets it on the CPU
     vision = "none"
     if sees:
-        auto = "gpu" if vram >= POLY_VISION_GPU_GB else "cpu"
+        auto = "gpu" if vram >= POLY_VISION_GPU_GB or (hip and family == "inkling" and vram >= 8) else "cpu"
         if a.vision:
             vision = {"yes": auto, "no": "none"}.get(a.vision, a.vision)
         else:
@@ -10889,6 +10923,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
                              (not a.build and prev_meta.get("portable"))))
     eng = build_engine_poly_hip(gpu, llama, portable) if hip else \
         build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable)
+    if hip and family == "inkling" and vision != "none":
+        build_inkling_hip_vision(eng, gpu, llama, vision, portable)
     lib_dirs = engine_lib_dirs(eng)
     ok(f"engine: {eng / POLY_EXE}")
 
@@ -11057,11 +11093,28 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     if vision != "none":
         # the most rows a picture becomes: one of this engine's prompt batches (1,024) holds a picture of Gemma 4's
         vt = vision_tokens(a.vision_tokens, vision, cfg_path if cfg_path.is_file() else earlier)
+        if hip and family == "inkling" and a.vision_tokens is None:
+            # A new Inkling reader keeps its native image budget, rather than the Qwen reader's CPU/GPU default.
+            prior = cfg_path if cfg_path.is_file() else earlier
+            previous_vision = json.loads(prior.read_text(encoding="utf-8")).get("vision") if prior else None
+            if not isinstance(previous_vision, dict) or previous_vision.get("max_tokens") is None:
+                vt = 4096
         if vt > fam.get("vision_most", vt):
             warn(f"--vision-tokens {vt}: {title} reads a picture in one prompt batch, {fam['vision_most']} tokens "
                  "unless the engine is started with a larger --prompt-batch; a picture with more is refused")
         cfg["vision"] = {"exe": str(eng / VEXE), "mmproj": str(mmproj), "model": str(gguf), "gpu": vision == "gpu",
                          "max_tokens": vt}
+        if hip and family == "inkling":
+            cfg["vision"].update(inkling_hip=True, elastic=True, elastic_mib=3072,
+                                 mode="auto" if a.vision == "yes" else vision, cpu_exe=str(eng / VEXE))
+            if vision == "gpu":
+                cfg["vision"]["exe"] = str(eng / HVEXE)
+            prompt_rows = 1024
+            for i, flag in enumerate(cfg["args"][:-1]):
+                if flag == "--prompt-batch":
+                    prompt_rows = int(cfg["args"][i + 1])
+            if (vt or 4096) > prompt_rows:
+                cfg["args"] += ["--prompt-batch", str(vt or 4096)]
         if vision == "cpu":
             cfg["vision"]["threads"] = max(1, (os.cpu_count() or 8) // 2)
     # requests at once: written only when given, else an earlier "parallel" is carried over (write_setup_config).

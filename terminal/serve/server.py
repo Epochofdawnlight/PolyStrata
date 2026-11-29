@@ -3190,6 +3190,7 @@ class Vision:
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         args = self.reader_args(cfg)
+        self.inkling_hip = cfg.get("inkling_hip") is True
         self.max_size = self.max_size_of(cfg.get("max_size"))   # opt-in: pictures larger than this box are scaled down
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
@@ -3625,7 +3626,15 @@ class Vision:
         for src in sources:
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
-            out.append(self.encode(src, keep=[p for p, _ in out]))
+            try:
+                result = self.encode(src, keep=[p for p, _ in out])
+            except (ValueError, RuntimeError, OSError) as e:
+                if not self.inkling_hip or self.on_cpu or not self.use_cpu():
+                    raise
+                print(f"[strata] Inkling HIP image encoding failed ({type(e).__name__}); retrying this image on the CPU", flush=True)
+                self.restart()
+                result = self.encode(src, keep=[p for p, _ in out])
+            out.append(result)
         return out
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
@@ -5316,6 +5325,8 @@ class Service:
         """The VRAM the engine keeps free for other programs outside an elastic encoder's turn: the last POST /v1/vram
         reserve, or 0 when none was asked (the cache grows back to its full size; None would leave the reserve the engine
         started with, a segment or more below the size it had)."""
+        if getattr(self.vision, "inkling_hip", False) and not self.vram_reserve_asked:
+            return None  # bare VRAM restores strata-poly's startup reserve, not transient free memory
         return self.vram_reserve if self.vram_reserve_asked else 0
 
     def _engine_has_vram_command(self) -> bool:
@@ -5323,6 +5334,18 @@ class Service:
         since 0.1.39; 0 refuses the command with its reason).  The Qwen3.6 engine path (src/qwen35/q36_engine.cu) reports no such key and
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
+
+    def _restore_inkling_vision_reserve(self):
+        """A GPU encode switched to CPU: return its cache budget before another request starts."""
+        v = self.vision
+        if (getattr(v, "inkling_hip", False) and getattr(v, "on_cpu", False) and self.vision_held
+                and hasattr(self.engine, "vram") and self.loaded()):
+            try:
+                self.engine.vram(self._engine_reserve())
+            except ValueError as e:
+                print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
+            else:
+                self.vision_held = False
 
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
@@ -5345,7 +5368,14 @@ class Service:
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
         if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
             try:
-                out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
+                reserve = self._engine_reserve()
+                if reserve is None and getattr(v, "inkling_hip", False):
+                    # INFO's vram_free_mib is not the startup margin. Bare VRAM restores and reports that margin.
+                    startup = self.engine.vram(None)
+                    if "reserve_mib" not in startup:
+                        raise ValueError("the engine did not report its startup VRAM reserve")
+                    reserve = int(startup["reserve_mib"])
+                out = self.engine.vram((reserve or 0) + v.elastic_mib)
                 self.vision_held = True
                 print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                       f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
@@ -5367,7 +5397,8 @@ class Service:
         took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
         on_cpu = getattr(v, "on_cpu", False)
         print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
-        if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+        self._restore_inkling_vision_reserve()
+        if on_cpu and not getattr(v, "inkling_hip", False) and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
             # the CPU reader needs no VRAM: the cache takes back what it made room for
             try:
                 self.engine.vram(self._engine_reserve())
@@ -6261,6 +6292,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    self._restore_inkling_vision_reserve()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
@@ -9892,7 +9924,15 @@ def start_model(cfg: dict, tok, lazy: bool = False):
         pw_cap = _configured_pool_workers(cfg)
         if pw_cap is not None and not vcfg.get("threads"):              # #6497: inherit explicit CPU thread cap
             vcfg["threads"] = pw_cap
-        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg):
+        if vcfg.get("inkling_hip") is True:
+            if cfg.get("backend") != "hip" or not poly_engine(cfg):
+                raise SystemExit("vision.inkling_hip requires the strata-poly HIP engine")
+            saved_args = list(cfg.get("args") or []) + list(cfg.get("user_args") or [])
+            if int(cfg.get("parallel") or 1) > 1 or any(a in saved_args for a in ("--batch", "--slots")):
+                raise SystemExit("Inkling HIP on-demand vision requires parallel=1 and no --batch/--slots")
+            if vcfg.get("mode", "auto") not in ("auto", "gpu", "cpu"):
+                raise SystemExit("Inkling HIP vision mode must be auto, gpu or cpu")
+        if vcfg.get("elastic") is True and vcfg.get("gpu") and poly_engine(cfg) and not vcfg.get("inkling_hip"):
             # the turns around the encoder ask for a reserve of 0: the whole cache for the Strata project's engine,
             # strata-poly's smallest reserve (256 MiB, under the one it started with)
             print('[strata] the vision section\'s "elastic" does not start a GPU encoder on demand with strata-poly: '

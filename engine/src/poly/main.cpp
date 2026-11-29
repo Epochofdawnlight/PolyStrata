@@ -175,7 +175,11 @@ private:
     void penalize(const Sampling& s, const std::vector<int32_t>& history) {
         const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
         seen_.clear();
-        for (size_t i = history.size() - n; i < history.size(); ++i) ++seen_[history[i]];
+        for (size_t i = history.size() - n; i < history.size(); ++i) {
+            // GENI picture rows use negative sentinels, not vocabulary indices.
+            if (history[i] < 0 || (size_t) history[i] >= pen_.size()) continue;
+            ++seen_[history[i]];
+        }
         for (const auto& [id, count] : seen_) {
             float& l = pen_[(size_t) id];
             l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
@@ -427,6 +431,9 @@ struct Session {
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
+        if (!pictures.at.empty() && std::getenv("STRATA_INKLING_VISION_TRACE"))
+            std::fprintf(stderr, "strata-poly vision: injected image_spans=%zu prompt_tokens=%lld\n",
+                         pictures.at.size(), (long long) n);
         r.resume = kept.resume(ids);
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
